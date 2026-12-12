@@ -3566,13 +3566,16 @@ function nextW(d=1){
   k = (k + d + own.length) % own.length; selW(own[k].id);
 }
 
-function spawnShot(x, y, z, vx, vy, vz, dm, r, fromPl, lf=1.2){
+function spawnShot(x, y, z, vx, vy, vz, dm, r, fromPl, lf=1.2, isRemote=false){
   const mesh = new THREE.Mesh(
     new THREE.SphereGeometry(r ? 0.6 : 0.25, 6, 6),
     new THREE.MeshBasicMaterial({ color: r ? 0xff6622 : (fromPl ? 0xffe066 : 0xff4444) })
   );
   mesh.position.set(x, y, z); scene.add(mesh);
-  shots.push({ x, y, z, vx, vy, vz, dm, r:r||0, lf, fromPl, mesh });
+  shots.push({ x, y, z, vx, vy, vz, dm, r:r||0, lf, fromPl, isRemote, mesh });
+  if(mpMode && fromPl && !isRemote && typeof mpBroadcast === 'function'){
+    mpBroadcast({ type:'shot', id: mpMyId, x, y, z, vx, vy, vz, dm, r:r||0, lf });
+  }
 }
 function spawnBoom(x, y, z, rad){
   sfx.boom();
@@ -3648,6 +3651,13 @@ function attack(){
         ns.hp = (ns.hp ?? 60) - w.dm;
         setW(Math.max(4, wanted)); heat = Math.max(heat, HT[4]);
         if(ns.hp <= 0){ ns.dead = true; ns.mesh.rotation.x = Math.PI/2; ns.mesh.position.y = 0.5; }
+      }
+    }
+    if(mpMode){
+      for(const [, rp] of mpPeers){
+        if(Math.hypot(rp.x - pl.x, rp.z - pl.z) < 4.5 && Math.abs((rp.y||0) - pl.y) < 3.0){
+          mpBroadcast({ type:'hit', id: mpMyId, nick: mpNick, target: rp.id, dm: w.dm });
+        }
       }
     }
     return;
@@ -4440,7 +4450,16 @@ function update(dt){
     const hitB = bAt(s.x, s.z, 0.2);
     let dead = s.lf <= 0 || (s.y <= 0.15 && s.vy < 0) || (!!hitB && !hitB.destroyed && s.y <= (hitB.h || 20));
     if(s.fromPl){
-      for(const p of peds) if(p.s!=='down' && Math.hypot(p.x-s.x, p.z-s.z)<2.2){ hurtPed(p, s.dm); addHeat(15); dead=true; break; }
+      if(mpMode && !s.isRemote){
+        for(const [, rp] of mpPeers){
+          const hitRad = rp.carBi >= 0 ? 4.2 : 2.0;
+          if(Math.hypot(rp.x - s.x, rp.z - s.z) < hitRad && Math.abs(((rp.y||0) + 1.5) - s.y) < 3.2){
+            mpBroadcast({ type:'hit', id: mpMyId, nick: mpNick, target: rp.id, dm: s.dm });
+            dead = true; break;
+          }
+        }
+      }
+      if(!dead) for(const p of peds) if(p.s!=='down' && Math.hypot(p.x-s.x, p.z-s.z)<2.2){ hurtPed(p, s.dm); addHeat(15); dead=true; break; }
       if(!dead) for(const g of gangPeds) if(g.s!=='down' && Math.hypot(g.x-s.x, g.z-s.z)<2.8){ hurtGang(g, s.dm); dead=true; break; }
       if(!dead) for(const n of nutrias) if(!n.dead && Math.hypot(n.mesh.position.x-s.x, n.mesh.position.z-s.z)<2.6){ hurtNutria(n, s.dm); dead=true; break; }
       if(!dead && isBossUnlocked() && !finalBoss.defeated && Math.hypot(finalBoss.x-s.x, finalBoss.z-s.z)<3.2){
@@ -4866,12 +4885,13 @@ function update(dt){
   if(mpMode){
     mpSyncT -= dt;
     if(mpSyncT <= 0){
-      mpSyncT = 0.07;
+      const moving = !!pl.car || keys.KeyW || keys.KeyA || keys.KeyS || keys.KeyD || keys.ArrowUp || keys.ArrowDown || keys.ArrowLeft || keys.ArrowRight || tc.m > 0.15;
+      mpSyncT = moving ? 0.09 : 0.45;
       mpBroadcast(getLocalMpState());
     }
     const nowMs = performance.now();
     for(const [pid, rp] of mpPeers){
-      if(nowMs - rp.lastSeen > 8000){ removeRemotePlayer(pid); continue; }
+      if(nowMs - rp.lastSeen > 15000){ removeRemotePlayer(pid); continue; }
       rp.x += (rp.tx - rp.x) * Math.min(1, dt * 12);
       rp.y += (rp.ty - rp.y) * Math.min(1, dt * 12);
       rp.z += (rp.tz - rp.z) * Math.min(1, dt * 12);
@@ -5076,7 +5096,7 @@ const MP_SERVER_NAME = 'Черний тирх';
 const MP_GLOBAL_ROOM_ID = 'novium-city-cherniy-tirh-v270';
 const MP_MAX_PLAYERS = 10;
 let mpMode = false, mpIsHost = false, mpNick = 'Гравець', mpRoomCode = '';
-let mpPeer = null, mpBC = null, mpHostConn = null, mpSyncT = 0;
+let mpPeer = null, mpBC = null, mpHostConn = null, mpSyncT = 0, mpWS = null, mpWsConnected = false, mpPingTimer = null, mpReconnTimer = null, mpBrokerIdx = 0;
 const mpMyId = 'p_' + Math.random().toString(36).slice(2, 9);
 const mpConns = new Map();
 const mpPeers = new Map();
@@ -5124,7 +5144,8 @@ function makeNameSprite(txt){
 
 function updateMpHudCount(){
   const cnt = Math.min(MP_MAX_PLAYERS, 1 + mpPeers.size);
-  if($('mpTitle')) $('mpTitle').textContent = `🌐 ${MP_SERVER_NAME}${mpRoomCode ? ' ['+mpRoomCode+']' : ''} · ${cnt}/${MP_MAX_PLAYERS}`;
+  const stDot = mpWsConnected ? '🟢' : '🟡';
+  if($('mpTitle')) $('mpTitle').textContent = `${stDot} ${MP_SERVER_NAME}${mpRoomCode ? ' ['+mpRoomCode+']' : ''} · ${cnt}/${MP_MAX_PLAYERS}`;
   if($('mpCopyBtn')) $('mpCopyBtn').style.display = mpRoomCode ? 'inline-block' : 'none';
   const st = $('mpStatusTxt');
   if(st) st.textContent = `Сервер «${MP_SERVER_NAME}» (${cnt}/${MP_MAX_PLAYERS}) · Версія: ${GAME_VERSION}`;
@@ -5188,60 +5209,95 @@ function removeRemotePlayer(id){
   }
 }
 
+const MP_MQTT_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt'
+];
+const mpEnc = new TextEncoder();
+const mpDec = new TextDecoder();
+function mpMqttStr(s){
+  const b = mpEnc.encode(s);
+  const out = new Uint8Array(2 + b.length);
+  out[0] = (b.length >> 8) & 0xff; out[1] = b.length & 0xff;
+  out.set(b, 2); return out;
+}
+function mpMqttVarLen(n){
+  const out = [];
+  do { let d = n % 128; n = Math.floor(n / 128); if(n > 0) d |= 128; out.push(d); } while(n > 0);
+  return Uint8Array.from(out);
+}
+function mpMqttPkt(typeByte, body){
+  const vl = mpMqttVarLen(body.length);
+  const out = new Uint8Array(1 + vl.length + body.length);
+  out[0] = typeByte; out.set(vl, 1); out.set(body, 1 + vl.length);
+  return out;
+}
+function mpMqttConnectPkt(clientId){
+  const vh = Uint8Array.from([0,4,77,81,84,84,4,2,0,60]);
+  const pl = mpMqttStr(clientId);
+  const body = new Uint8Array(vh.length + pl.length);
+  body.set(vh, 0); body.set(pl, vh.length);
+  return mpMqttPkt(0x10, body);
+}
+function mpMqttSubscribePkt(topic){
+  const t = mpMqttStr(topic);
+  const body = new Uint8Array(2 + t.length + 1);
+  body[0] = 0; body[1] = 1; body.set(t, 2); body[2 + t.length] = 0;
+  return mpMqttPkt(0x82, body);
+}
+function mpMqttPublishPkt(topic, text){
+  const t = mpMqttStr(topic);
+  const p = mpEnc.encode(text);
+  const body = new Uint8Array(t.length + p.length);
+  body.set(t, 0); body.set(p, t.length);
+  return mpMqttPkt(0x30, body);
+}
+
+function mpTopic(){ return 'ncc2/tirh/v270/' + (mpRoomCode || 'GLOBAL'); }
+
 function mpBroadcast(msg, excludeId=null){
   if(mpBC) try{ mpBC.postMessage(msg); }catch(_){}
-  if(mpIsHost){
-    for(const [pid, item] of mpConns){
-      if(pid !== excludeId && item.conn && item.conn.open) try{ item.conn.send(msg); }catch(_){}
-    }
-  } else if(mpHostConn && mpHostConn.open){
-    try{ mpHostConn.send(msg); }catch(_){}
+  if(mpWS && mpWS.readyState === 1 && mpWsConnected){
+    try{ mpWS.send(mpMqttPublishPkt(mpTopic(), JSON.stringify(msg))); }catch(_){}
   }
 }
 
-function handleMpPacket(msg, fromConn=null){
+function handleMpPacket(msg){
   if(!msg || !msg.type) return;
+  if(msg.id === mpMyId) return;
   if(msg.type === 'hello'){
-    if(msg.ver !== GAME_VERSION){
-      if(fromConn) try{ fromConn.send({ type:'reject', reason:`Невідповідна версія гри! Сервер: ${GAME_VERSION}, у вас: ${msg.ver}` }); }catch(_){}
+    if(msg.ver && msg.ver !== GAME_VERSION){
+      addMpChatLine('Система', `⚠️ У гравця ${msg.nick || 'Гравець'} інша версія (${msg.ver})`);
       return;
     }
-    if(mpPeers.size >= MP_MAX_PLAYERS - 1){
-      if(fromConn) try{ fromConn.send({ type:'reject', reason:`Сервер «${MP_SERVER_NAME}» заповнений (${MP_MAX_PLAYERS}/${MP_MAX_PLAYERS})!` }); }catch(_){}
-      return;
-    }
-    if(fromConn){
-      mpConns.set(msg.id, { conn: fromConn, nick: msg.nick || 'Гравець' });
-      try{ fromConn.send({ type:'welcome', ver: GAME_VERSION, server: MP_SERVER_NAME }); }catch(_){}
-      for(const [, rp] of mpPeers){
-        try{ fromConn.send({ type:'state', id: rp.id, nick: rp.nick, skin: rp.skin, x: rp.x, y: rp.y, z: rp.z, a: rp.a, carBi: rp.carBi }); }catch(_){}
-      }
-      try{ fromConn.send(getLocalMpState()); }catch(_){}
-    }
-    upsertRemotePlayer(msg.state || { id: msg.id, nick: msg.nick, skin: plSkin, x: pl.x, y: pl.y, z: pl.z, a: pl.a, carBi: pl.car ? pl.car.bi : -1 });
-    return;
-  }
-  if(msg.type === 'reject'){
-    say('❌ ' + (msg.reason || 'Відхилено сервером'));
-    leaveMultiplayer();
-    return;
-  }
-  if(msg.type === 'welcome'){
-    say(`🌐 Ви на сервері «${MP_SERVER_NAME}» (v${GAME_VERSION})!`);
-    enterMultiplayerPlay();
+    upsertRemotePlayer(msg.state || { id: msg.id, nick: msg.nick, skin: 'default', x: pl.x, y: 0, z: pl.z, a: 0, carBi: -1 });
+    mpBroadcast(getLocalMpState());
     return;
   }
   if(msg.type === 'state'){
     upsertRemotePlayer(msg);
-    if(mpIsHost) mpBroadcast(msg, msg.id);
-  } else if(msg.type === 'chat'){
-    if(msg.id !== mpMyId){
-      addMpChatLine(msg.nick || 'Гравець', msg.text || '');
-      if(mpIsHost) mpBroadcast(msg, msg.id);
+  } else if(msg.type === 'shot'){
+    spawnShot(msg.x, msg.y, msg.z, msg.vx, msg.vy, msg.vz, 0, msg.r||0, false, msg.lf||1.0, true);
+  } else if(msg.type === 'hit'){
+    if(msg.target === mpMyId){
+      const dm = Number(msg.dm) || 15;
+      pl.hp = Math.max(0, pl.hp - dm);
+      pl.hurt = 0.28; sfx.hit();
+      say(`💥 Вас поранив ${msg.nick || 'Гравець'} (-${Math.round(dm)} HP)`);
+      if(pl.hp <= 0){
+        mpBroadcast({ type:'kill', id: mpMyId, killer: msg.nick || 'Гравець', victim: mpNick });
+        addMpChatLine('Система', `💀 ${msg.nick || 'Гравець'} знищив вас!`);
+        pl.hp = 100;
+        if(pl.car){ pl.car = null; pl.mesh.visible = true; }
+        pl.x = -26 + (Math.random()-0.5)*16; pl.z = 16 + (Math.random()-0.5)*16; pl.y = 0;
+      }
     }
+  } else if(msg.type === 'kill'){
+    addMpChatLine('Система', `💀 ${msg.killer} знищив ${msg.victim}!`);
+  } else if(msg.type === 'chat'){
+    addMpChatLine(msg.nick || 'Гравець', msg.text || '');
   } else if(msg.type === 'leave'){
     removeRemotePlayer(msg.id);
-    if(mpIsHost){ mpConns.delete(msg.id); mpBroadcast(msg, msg.id); }
   }
 }
 
@@ -5268,25 +5324,24 @@ function enterMultiplayerPlay(){
   updateMpHudCount();
 }
 
-function leaveMultiplayer(){
-  mpBroadcast({ type:'leave', id: mpMyId });
-  mpMode = false; mpIsHost = false;
-  if(mpBC){ try{ mpBC.close(); }catch(_){} mpBC = null; }
+function closeMpTransport(){
+  mpWsConnected = false;
+  if(mpPingTimer){ clearInterval(mpPingTimer); mpPingTimer = null; }
+  if(mpReconnTimer){ clearTimeout(mpReconnTimer); mpReconnTimer = null; }
+  if(mpWS){ try{ mpWS.onclose = null; mpWS.onerror = null; mpWS.close(); }catch(_){} mpWS = null; }
   if(mpPeer){ try{ mpPeer.destroy(); }catch(_){} mpPeer = null; }
+}
+
+function leaveMultiplayer(){
+  if(mpMode) mpBroadcast({ type:'leave', id: mpMyId });
+  mpMode = false; mpIsHost = false;
+  closeMpTransport();
+  if(mpBC){ try{ mpBC.close(); }catch(_){} mpBC = null; }
   mpConns.clear(); mpHostConn = null;
   for(const [id] of mpPeers) removeRemotePlayer(id);
   if($('mpHud')) $('mpHud').style.display = 'none';
 }
 
-const MP_PEER_OPTS = {
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:global.stun.twilio.com:3478' }
-    ]
-  }
-};
 function genRoomCode(){
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let s = '';
@@ -5310,49 +5365,99 @@ function setupTirhBC(code){
   }
 }
 
+function connectMpRoom(brokerIdx=0){
+  if(!mpMode || !mpRoomCode) return;
+  closeMpTransport();
+  mpBrokerIdx = brokerIdx % MP_MQTT_BROKERS.length;
+  const url = MP_MQTT_BROKERS[mpBrokerIdx];
+  updateMpHudCount();
+  let rxBuf = new Uint8Array(0);
+  let opened = false;
+  try{
+    const ws = new WebSocket(url, 'mqtt');
+    ws.binaryType = 'arraybuffer';
+    mpWS = ws;
+    const failTimer = setTimeout(() => {
+      if(!opened && mpMode && mpWS === ws){
+        connectMpRoom(mpBrokerIdx + 1);
+      }
+    }, 4500);
+    ws.onopen = () => {
+      opened = true;
+      clearTimeout(failTimer);
+      ws.send(mpMqttConnectPkt('ncc2_' + mpMyId + '_' + Math.floor(Math.random()*999)));
+    };
+    ws.onmessage = ev => {
+      const chunk = new Uint8Array(ev.data);
+      const merged = new Uint8Array(rxBuf.length + chunk.length);
+      merged.set(rxBuf, 0); merged.set(chunk, rxBuf.length);
+      rxBuf = merged;
+      while(rxBuf.length >= 2){
+        let mult = 1, val = 0, pos = 1, done = false;
+        while(pos < rxBuf.length){
+          const b = rxBuf[pos++];
+          val += (b & 127) * mult;
+          if((b & 128) === 0){ done = true; break; }
+          mult *= 128;
+          if(mult > 2097152){ rxBuf = new Uint8Array(0); return; }
+        }
+        if(!done || rxBuf.length < pos + val) break;
+        const type = rxBuf[0] >> 4;
+        const flags = rxBuf[0] & 0x0f;
+        const body = rxBuf.slice(pos, pos + val);
+        rxBuf = rxBuf.slice(pos + val);
+        if(type === 2){ // CONNACK
+          mpWsConnected = true;
+          ws.send(mpMqttSubscribePkt(mpTopic()));
+          updateMpHudCount();
+          addMpChatLine('Система', `🟢 Підключено до «${MP_SERVER_NAME}» (Код: ${mpRoomCode})`);
+          const hello = { type:'hello', id: mpMyId, nick: mpNick, ver: GAME_VERSION, state: getLocalMpState() };
+          mpBroadcast(hello);
+          mpBroadcast(getLocalMpState());
+          if(mpPingTimer) clearInterval(mpPingTimer);
+          mpPingTimer = setInterval(() => {
+            if(ws.readyState === 1) try{ ws.send(Uint8Array.from([0xC0, 0x00])); }catch(_){}
+          }, 25000);
+        } else if(type === 3){ // PUBLISH
+          const qos = (flags >> 1) & 3;
+          const tLen = (body[0] << 8) | body[1];
+          const pStart = 2 + tLen + (qos > 0 ? 2 : 0);
+          try{
+            const data = JSON.parse(mpDec.decode(body.slice(pStart)));
+            handleMpPacket(data);
+          }catch(_){}
+        }
+      }
+    };
+    ws.onerror = () => {
+      if(!opened && mpMode && mpWS === ws){
+        clearTimeout(failTimer);
+        mpReconnTimer = setTimeout(() => connectMpRoom(mpBrokerIdx + 1), 800);
+      }
+    };
+    ws.onclose = () => {
+      if(mpMode && mpWS === ws){
+        mpWsConnected = false;
+        updateMpHudCount();
+        clearTimeout(failTimer);
+        mpReconnTimer = setTimeout(() => connectMpRoom(mpBrokerIdx), 1500);
+      }
+    };
+  }catch(_){
+    mpReconnTimer = setTimeout(() => connectMpRoom(mpBrokerIdx + 1), 1500);
+  }
+}
+
 window.createTirhServer = () => {
   initA();
   const ni = $('mpNickInput');
   mpNick = (ni && ni.value.trim()) ? ni.value.trim().slice(0,16) : 'Гравець';
   mpRoomCode = genRoomCode();
-  const peerId = 'ncc2-tirh-' + mpRoomCode;
+  mpIsHost = true;
   setupTirhBC(mpRoomCode);
-  const hello = { type:'hello', id: mpMyId, nick: mpNick, ver: GAME_VERSION, state: getLocalMpState() };
-  if(mpBC) try{ mpBC.postMessage(hello); }catch(_){}
   enterMultiplayerPlay();
-  addMpChatLine('Система', `Створення сервера «${MP_SERVER_NAME}» (Код: ${mpRoomCode})...`);
-  if(typeof Peer === 'undefined'){
-    addMpChatLine('Система', '⚠️ PeerJS не завантажився — працює локальний режим вкладок');
-    return;
-  }
-  try{
-    if(mpPeer){ try{ mpPeer.destroy(); }catch(_){} mpPeer = null; }
-    mpIsHost = true;
-    mpPeer = new Peer(peerId, MP_PEER_OPTS);
-    mpPeer.on('open', () => {
-      mpIsHost = true;
-      updateMpHudCount();
-      addMpChatLine('Система', `✅ Сервер створено! Передайте другу код: ${mpRoomCode}`);
-    });
-    mpPeer.on('connection', conn => {
-      conn.on('data', data => {
-        handleMpPacket(data, conn);
-        if(data && data.type === 'hello'){
-          const st = data.state || { type:'state', id: data.id, nick: data.nick, skin: plSkin, x: pl.x, y: pl.y, z: pl.z, a: pl.a, carBi: -1 };
-          mpBroadcast(st, data.id);
-        }
-      });
-      conn.on('open', () => {
-        if(mpMode) try{ conn.send(getLocalMpState()); }catch(_){}
-      });
-      conn.on('close', () => {
-        for(const [pid, item] of mpConns) if(item.conn === conn){ mpConns.delete(pid); removeRemotePlayer(pid); }
-      });
-    });
-    mpPeer.on('error', err => {
-      addMpChatLine('Система', '⚠️ Помилка P2P: ' + (err && err.type ? err.type : 'збій'));
-    });
-  }catch(_){}
+  addMpChatLine('Система', `🟡 Підключення до сервера «${MP_SERVER_NAME}» (Код: ${mpRoomCode})...`);
+  connectMpRoom(0);
 };
 
 window.joinTirhByCode = () => {
@@ -5366,44 +5471,11 @@ window.joinTirhByCode = () => {
     return;
   }
   mpRoomCode = code;
-  const targetPeerId = 'ncc2-tirh-' + code;
+  mpIsHost = false;
   setupTirhBC(code);
-  const hello = { type:'hello', id: mpMyId, nick: mpNick, ver: GAME_VERSION, state: getLocalMpState() };
-  if(mpBC) try{ mpBC.postMessage(hello); }catch(_){}
   enterMultiplayerPlay();
-  addMpChatLine('Система', `Підключення до «${MP_SERVER_NAME}» за кодом ${code}...`);
-  if(typeof Peer === 'undefined'){
-    addMpChatLine('Система', '⚠️ PeerJS не завантажився — працює локальний режим вкладок');
-    return;
-  }
-  try{
-    if(mpPeer){ try{ mpPeer.destroy(); }catch(_){} mpPeer = null; }
-    mpIsHost = false;
-    mpPeer = new Peer(MP_PEER_OPTS);
-    mpPeer.on('open', () => {
-      mpHostConn = mpPeer.connect(targetPeerId, { reliable: true });
-      mpHostConn.on('open', () => {
-        mpHostConn.send(hello);
-        mpHostConn.send(getLocalMpState());
-        addMpChatLine('Система', `✅ Підключено до кімнати ${code}!`);
-      });
-      mpHostConn.on('data', data => handleMpPacket(data));
-      mpHostConn.on('close', () => {
-        if(mpMode){
-          say('🔌 Хост закрив сервер «Черний тирх»');
-          addMpChatLine('Система', '🔌 Зв’язок з хостом втрачено');
-        }
-      });
-    });
-    mpPeer.on('error', err => {
-      if(err && err.type === 'peer-unavailable'){
-        addMpChatLine('Система', `❌ Сервер з кодом ${code} не знайдено або вже закритий`);
-        say('❌ Сервер з кодом ' + code + ' не знайдено!');
-      } else {
-        addMpChatLine('Система', '⚠️ P2P: ' + (err && err.type ? err.type : 'помилка'));
-      }
-    });
-  }catch(_){}
+  addMpChatLine('Система', `🟡 Вхід у кімнату ${code}...`);
+  connectMpRoom(0);
 };
 
 window.addEventListener('beforeunload', () => {
